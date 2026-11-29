@@ -1,7 +1,8 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
 streamlit
-yfinance
+yfinance>=0.2.58
+curl_cffi
 pandas
 numpy
 scikit-learn
