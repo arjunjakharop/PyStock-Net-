@@ -1,31 +1,64 @@
+import math
 import time
 import numpy as np
 import pandas as pd
-import yfinance as yf
-import streamlit as st
 import plotly.graph_objects as go
+import streamlit as st
 import torch
 import torch.nn as nn
-from torch.utils.data import TensorDataset, DataLoader
 from sklearn.preprocessing import RobustScaler
-from sklearn.metrics import root_mean_squared_error
-
-st.set_page_config(page_title="PyStockNet | AI Market Forecaster", layout="wide")
-
-SEED = 42
-np.random.seed(SEED)
-torch.manual_seed(SEED)
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+from torch.utils.data import DataLoader, TensorDataset
+import yfinance as yf
 
 
-def flatten_yf(df: pd.DataFrame) -> pd.DataFrame:
-    if isinstance(df.columns, pd.MultiIndex):
-        df = df.copy()
-        df.columns = df.columns.get_level_values(0)
-    return df
+st.set_page_config(
+    page_title="PyStockNet | AI Market Forecaster",
+    page_icon="📈",
+    layout="wide",
+)
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+def set_seed(seed: int = 42) -> None:
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def flatten_yf(df: pd.DataFrame | None) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = [str(c[0]) for c in out.columns]
+    else:
+        out.columns = [str(c) for c in out.columns]
+    out = out.loc[:, ~out.columns.duplicated()]
+    out.index = pd.to_datetime(out.index)
+    out = out.sort_index()
+    return out
+
+
+def _fetch_series(symbol: str, kwargs: dict) -> pd.DataFrame:
+    try:
+        df = flatten_yf(yf.download(symbol, **kwargs))
+        if df is not None and not df.empty and "Close" in df.columns:
+            return df
+    except Exception:
+        pass
+
+    try:
+        hist_kwargs = {k: v for k, v in kwargs.items() if k not in {"auto_adjust", "progress"}}
+        hist = flatten_yf(yf.Ticker(symbol).history(**hist_kwargs, auto_adjust=True))
+        if hist is not None and not hist.empty and "Close" in hist.columns:
+            return hist
+    except Exception:
+        pass
+
+    return pd.DataFrame()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def load_market_frame(
     ticker: str = "NVDA",
     context_tickers: tuple[str, ...] = ("QQQ", "^VIX"),
@@ -33,148 +66,174 @@ def load_market_frame(
     period: str | None = None,
     interval: str = "1d",
 ) -> pd.DataFrame:
+    symbol = ticker.strip().upper()
+    if not symbol:
+        raise ValueError("Please enter a valid ticker symbol.")
+
     intraday = {"1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h"}
     if interval in intraday and period is None:
         period = "5d" if interval == "1m" else ("60d" if interval != "1h" else "730d")
         start = None
 
-    kwargs = {"interval": interval, "auto_adjust": True, "progress": False}
+    kwargs: dict = {"interval": interval, "auto_adjust": True, "progress": False}
     if period is not None:
         kwargs["period"] = period
     else:
         kwargs["start"] = start
 
-    base_df = flatten_yf(yf.download(ticker, **kwargs))
-    if base_df.empty:
-        raise RuntimeError(f"No rows returned for {ticker} ({interval}).")
+    raw_target = _fetch_series(symbol, kwargs)
+    if raw_target.empty or "Close" not in raw_target.columns:
+        raise ValueError(f"No rows returned for {symbol} ({interval}).")
 
-    frame = base_df[["Open", "High", "Low", "Close", "Volume"]].copy()
+    target_df = raw_target[["Close"]].copy()
+    target_df["Close"] = pd.to_numeric(target_df["Close"], errors="coerce")
+    target_df = target_df.dropna()
+    if len(target_df) < 50:
+        raise ValueError(f"Not enough bars returned for '{symbol}' ({len(target_df)} rows).")
 
+    out = target_df.copy()
     for ctx in context_tickers:
-        ctx_df = flatten_yf(yf.download(ctx, **kwargs))
-        if not ctx_df.empty and "Close" in ctx_df.columns:
-            col_name = f"{ctx.replace('^', '').lower()}_close"
-            frame[col_name] = ctx_df["Close"].reindex(frame.index).ffill()
+        ctx_raw = _fetch_series(ctx, kwargs)
+        col_name = (
+            "QQQ_Close"
+            if ctx == "QQQ"
+            else ("VIX_Close" if ctx == "^VIX" else f"{ctx}_Close")
+        )
+        if not ctx_raw.empty and "Close" in ctx_raw.columns:
+            s = pd.to_numeric(ctx_raw["Close"], errors="coerce").dropna()
+            out[col_name] = s.reindex(out.index).ffill().bfill()
+        else:
+            out[col_name] = out["Close"]
 
-    return frame
-
-
-def engineer_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    out = df.copy()
-    prev_close = out["Close"].shift(1).replace(0, np.nan)
-
-    out["ret"] = out["Close"].pct_change()
-    out["log_ret"] = np.log(out["Close"] / prev_close)
-    out["hl_range"] = (out["High"] - out["Low"]) / out["Close"].replace(0, np.nan)
-    out["oc_gap"] = (out["Open"] - prev_close) / prev_close
-    out["vol_chg"] = out["Volume"].pct_change()
-    out["vol_ratio_20"] = out["Volume"] / out["Volume"].rolling(20).mean().replace(0, np.nan)
-    out["volat_20"] = out["ret"].rolling(20).std()
-    out["sma_ratio_10"] = out["Close"] / out["Close"].rolling(10).mean().replace(0, np.nan) - 1.0
-    out["sma_ratio_30"] = out["Close"] / out["Close"].rolling(30).mean().replace(0, np.nan) - 1.0
-
-    ema12 = out["Close"].ewm(span=12, adjust=False).mean()
-    ema26 = out["Close"].ewm(span=26, adjust=False).mean()
-    macd = ema12 - ema26
-    signal = macd.ewm(span=9, adjust=False).mean()
-    out["macd_hist_norm"] = (macd - signal) / out["Close"].replace(0, np.nan)
-
-    delta = out["Close"].diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    out["rsi_14"] = 100.0 - (100.0 / (1.0 + gain / (loss + 1e-8)))
-
-    cols = [
-        "ret", "log_ret", "hl_range", "oc_gap",
-        "vol_chg", "vol_ratio_20", "volat_20",
-        "sma_ratio_10", "sma_ratio_30", "macd_hist_norm", "rsi_14",
-    ]
-
-    if "qqq_close" in out.columns:
-        out["qqq_ret"] = out["qqq_close"].pct_change()
-        out["rel_ret_qqq"] = out["ret"] - out["qqq_ret"]
-        cols.extend(["qqq_ret", "rel_ret_qqq"])
-
-    if "vix_close" in out.columns:
-        out["vix_chg"] = out["vix_close"].pct_change()
-        cols.extend(["vix_close", "vix_chg"])
-
-    out = out.replace([np.inf, -np.inf], np.nan).dropna().copy()
-    return out, cols
+    out = out.dropna()
+    if len(out) < 50:
+        raise ValueError(f"Insufficient aligned rows for '{symbol}' ({len(out)} rows).")
+    return out
 
 
-def build_multistep_sequences(scaled_x: np.ndarray, returns: np.ndarray, seq_len: int, horizon: int):
-    X_seq, Y_seq, base_idx = [], [], []
-    for i in range(seq_len - 1, len(returns) - horizon):
-        X_seq.append(scaled_x[i - seq_len + 1 : i + 1])
-        Y_seq.append(returns[i + 1 : i + 1 + horizon])
-        base_idx.append(i)
+def compute_rsi(series: pd.Series, window: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / window, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / window, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return rsi.fillna(50.0)
+
+
+def build_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    feat = pd.DataFrame(index=df.index)
+    close = df["Close"].astype(float)
+    qqq = df["QQQ_Close"].astype(float)
+    vix = df["VIX_Close"].astype(float)
+
+    feat["log_ret_1"] = np.log(close / close.shift(1))
+    feat["log_ret_3"] = np.log(close / close.shift(3))
+    feat["log_ret_5"] = np.log(close / close.shift(5))
+
+    rsi = compute_rsi(close, window=14)
+    feat["rsi_norm"] = (rsi - 50.0) / 50.0
+
+    ema_fast = close.ewm(span=12, adjust=False).mean()
+    ema_slow = close.ewm(span=26, adjust=False).mean()
+    macd = ema_fast - ema_slow
+    macd_signal = macd.ewm(span=9, adjust=False).mean()
+    feat["macd_hist_rel"] = (macd - macd_signal) / close.replace(0.0, np.nan)
+
+    feat["vol_10"] = feat["log_ret_1"].rolling(10).std()
+    feat["vol_20"] = feat["log_ret_1"].rolling(20).std()
+
+    sma_10 = close.rolling(10).mean()
+    sma_20 = close.rolling(20).mean()
+    feat["price_vs_sma10"] = (close - sma_10) / sma_10.replace(0.0, np.nan)
+    feat["price_vs_sma20"] = (close - sma_20) / sma_20.replace(0.0, np.nan)
+
+    feat["qqq_ret_1"] = np.log(qqq / qqq.shift(1))
+    feat["qqq_ret_5"] = np.log(qqq / qqq.shift(5))
+    feat["vix_level_norm"] = (vix - 20.0) / 15.0
+    feat["vix_chg_1"] = (vix - vix.shift(1)) / vix.shift(1).replace(0.0, np.nan)
+
+    feat = feat.replace([np.inf, -np.inf], np.nan).dropna()
+    feature_cols = list(feat.columns)
+    return feat, feature_cols
+
+
+def make_sequences(
+    scaled_x: np.ndarray,
+    close_arr: np.ndarray,
+    seq_len: int,
+    horizon: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    xs, y_ret, y_dir, base_prices = [], [], [], []
+    n = len(scaled_x)
+    max_idx = n - horizon
+    for i in range(seq_len, max_idx):
+        xs.append(scaled_x[i - seq_len : i])
+        p_now = close_arr[i - 1]
+        p_next = close_arr[i]
+        p_future = close_arr[i + horizon - 1]
+        if p_now <= 0 or p_next <= 0 or p_future <= 0:
+            continue
+        future_rets = [
+            math.log(close_arr[i + h] / close_arr[i + h - 1])
+            for h in range(horizon)
+            if close_arr[i + h - 1] > 0
+        ]
+        if len(future_rets) != horizon:
+            continue
+        y_ret.append(future_rets)
+        y_dir.append(1.0 if p_next > p_now else 0.0)
+        base_prices.append(p_now)
+
     return (
-        np.asarray(X_seq, dtype=np.float32),
-        np.asarray(Y_seq, dtype=np.float32),
-        np.asarray(base_idx, dtype=np.int64),
-    )
-
-
-def build_direction_sequences(scaled_x: np.ndarray, returns: np.ndarray, seq_len: int):
-    X_seq, y_dir, next_ret = [], [], []
-    for i in range(seq_len - 1, len(returns) - 1):
-        X_seq.append(scaled_x[i - seq_len + 1 : i + 1])
-        r_next = returns[i + 1]
-        y_dir.append(1.0 if r_next > 0 else 0.0)
-        next_ret.append(r_next)
-    return (
-        np.asarray(X_seq, dtype=np.float32),
+        np.asarray(xs, dtype=np.float32),
+        np.asarray(y_ret, dtype=np.float32),
         np.asarray(y_dir, dtype=np.float32),
-        np.asarray(next_ret, dtype=np.float32),
+        np.asarray(base_prices, dtype=np.float32),
     )
 
 
-class PriceReturnLSTM(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int = 64, num_layers: int = 2, horizon: int = 5, dropout: float = 0.25):
+class LSTMReturnModel(nn.Module):
+    def __init__(self, input_size: int, hidden_size: int = 64, horizon: int = 5):
         super().__init__()
-        self.lstm = nn.LSTM(input_dim, hidden_dim, num_layers, batch_first=True, dropout=dropout if num_layers > 1 else 0.0)
-        self.norm = nn.LayerNorm(hidden_dim)
-        self.head = nn.Sequential(nn.Linear(hidden_dim, 32), nn.SiLU(), nn.Dropout(dropout), nn.Linear(32, horizon))
+        self.lstm = nn.LSTM(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=2,
+            batch_first=True,
+            dropout=0.15,
+        )
+        self.head = nn.Sequential(
+            nn.Linear(hidden_size, 32),
+            nn.GELU(),
+            nn.Linear(32, horizon),
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out, _ = self.lstm(x)
-        return self.head(self.norm(out[:, -1, :]))
+        return self.head(out[:, -1, :])
 
 
-class DirectionLSTM(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int = 64, num_layers: int = 2, dropout: float = 0.2):
+class LSTMDirectionModel(nn.Module):
+    def __init__(self, input_size: int, hidden_size: int = 64):
         super().__init__()
-        self.lstm = nn.LSTM(input_dim, hidden_dim, num_layers, batch_first=True, dropout=dropout if num_layers > 1 else 0.0)
-        self.norm = nn.LayerNorm(hidden_dim)
-        self.head = nn.Sequential(nn.Linear(hidden_dim, 32), nn.SiLU(), nn.Linear(32, 1))
+        self.lstm = nn.LSTM(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=2,
+            batch_first=True,
+            dropout=0.15,
+        )
+        self.head = nn.Sequential(
+            nn.Linear(hidden_size, 32),
+            nn.GELU(),
+            nn.Linear(32, 1),
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out, _ = self.lstm(x)
-        return self.head(self.norm(out[:, -1, :])).squeeze(-1)
-
-
-def compute_win_stats(probs_up: np.ndarray, next_rets: np.ndarray, threshold: float = 0.55) -> dict:
-    calls = np.zeros_like(probs_up, dtype=np.int64)
-    calls[probs_up >= threshold] = 1
-    calls[(1.0 - probs_up) >= threshold] = -1
-
-    active = calls != 0
-    if active.sum() == 0:
-        return {"calls": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "win_loss_ratio": 0.0}
-
-    signed_rets = calls[active] * next_rets[active]
-    wins = int((signed_rets > 0).sum())
-    losses = int((signed_rets <= 0).sum())
-    win_rate = (wins / active.sum()) * 100.0
-    win_loss_ratio = (wins / losses) if losses > 0 else float("inf")
-    return {
-        "calls": int(active.sum()),
-        "wins": wins,
-        "losses": losses,
-        "win_rate": win_rate,
-        "win_loss_ratio": win_loss_ratio,
-    }
+        return self.head(out[:, -1, :]).squeeze(-1)
 
 
 def run_pystock_pipeline(
@@ -187,105 +246,145 @@ def run_pystock_pipeline(
     price_epochs: int,
     dir_epochs: int,
     threshold: float,
-):
-    raw = load_market_frame(ticker=ticker, start=start, period=period, interval=interval)
-    feat_df, feature_cols = engineer_features(raw)
+) -> dict:
+    set_seed(42)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    feats = feat_df[feature_cols].values
-    rets = feat_df["ret"].values
-    closes = feat_df["Close"].values
-    dates = feat_df.index
+    df = load_market_frame(
+        ticker=ticker,
+        context_tickers=("QQQ", "^VIX"),
+        start=start,
+        period=period,
+        interval=interval,
+    )
+    feat_df, _ = build_features(df)
+    aligned_close = df.loc[feat_df.index, "Close"].to_numpy(dtype=np.float32)
+    raw_x = feat_df.to_numpy(dtype=np.float32)
 
-    split = int(0.8 * len(feat_df))
-    tr_feats_raw, te_feats_raw = feats[:split], feats[split:]
-    tr_rets_raw, te_rets_raw = rets[:split], rets[split:]
-    tr_close_raw, te_close_raw = closes[:split], closes[split:]
-    te_dates_raw = dates[split:]
+    x_all, y_ret_all, y_dir_all, base_prices_all = make_sequences(
+        scaled_x=raw_x,
+        close_arr=aligned_close,
+        seq_len=seq_len,
+        horizon=horizon,
+    )
+
+    if len(x_all) < 60:
+        raise ValueError(
+            f"Not enough sequence windows ({len(x_all)}) for {ticker} with lookback={seq_len} and horizon={horizon}."
+        )
+
+    split_idx = int(len(x_all) * 0.8)
+    split_idx = max(30, min(split_idx, len(x_all) - 10))
+
+    x_train_raw, x_test_raw = x_all[:split_idx], x_all[split_idx:]
+    y_ret_train, y_ret_test = y_ret_all[:split_idx], y_ret_all[split_idx:]
+    y_dir_train, y_dir_test = y_dir_all[:split_idx], y_dir_all[split_idx:]
+    base_test = base_prices_all[split_idx:]
 
     scaler = RobustScaler()
-    tr_feats = scaler.fit_transform(tr_feats_raw)
-    te_feats = scaler.transform(te_feats_raw)
+    n_features = x_train_raw.shape[-1]
+    scaler.fit(x_train_raw.reshape(-1, n_features))
 
-    X_tr_p, y_tr_p, tr_base = build_multistep_sequences(tr_feats, tr_rets_raw, seq_len, horizon)
-    X_te_p, y_te_p, te_base = build_multistep_sequences(te_feats, te_rets_raw, seq_len, horizon)
+    def transform_3d(arr: np.ndarray) -> np.ndarray:
+        scaled = scaler.transform(arr.reshape(-1, n_features)).reshape(arr.shape)
+        return np.clip(scaled, -10.0, 10.0).astype(np.float32)
 
-    price_loader = DataLoader(TensorDataset(torch.from_numpy(X_tr_p), torch.from_numpy(y_tr_p)), batch_size=64, shuffle=True)
-    price_model = PriceReturnLSTM(len(feature_cols), horizon=horizon).to(device)
-    p_crit = nn.HuberLoss(delta=0.02)
-    p_opt = torch.optim.AdamW(price_model.parameters(), lr=1e-3, weight_decay=1e-4)
+    x_train = transform_3d(x_train_raw)
+    x_test = transform_3d(x_test_raw)
 
+    ret_ds = TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_ret_train))
+    ret_loader = DataLoader(ret_ds, batch_size=32, shuffle=True)
+
+    price_model = LSTMReturnModel(input_size=n_features, hidden_size=64, horizon=horizon).to(device)
+    ret_opt = torch.optim.AdamW(price_model.parameters(), lr=1e-3, weight_decay=1e-4)
+    ret_loss_fn = nn.HuberLoss(delta=0.02)
+
+    price_model.train()
     for _ in range(price_epochs):
-        price_model.train()
-        for bx, by in price_loader:
+        for bx, by in ret_loader:
             bx, by = bx.to(device), by.to(device)
-            p_opt.zero_grad()
-            loss = p_crit(price_model(bx), by)
+            ret_opt.zero_grad()
+            pred = price_model(bx)
+            loss = ret_loss_fn(pred, by)
             loss.backward()
-            nn.utils.clip_grad_norm_(price_model.parameters(), 1.0)
-            p_opt.step()
+            torch.nn.utils.clip_grad_norm_(price_model.parameters(), 1.0)
+            ret_opt.step()
 
-    price_model.eval()
-    with torch.no_grad():
-        tr_pred_rets = price_model(torch.from_numpy(X_tr_p).to(device)).cpu().numpy()
-        te_pred_rets = price_model(torch.from_numpy(X_te_p).to(device)).cpu().numpy()
+    dir_ds = TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_dir_train))
+    dir_loader = DataLoader(dir_ds, batch_size=32, shuffle=True)
 
-    tr_act_p = tr_close_raw[tr_base + 1]
-    tr_pred_p = tr_close_raw[tr_base] * (1.0 + tr_pred_rets[:, 0])
-    te_act_p = te_close_raw[te_base + 1]
-    te_pred_p = te_close_raw[te_base] * (1.0 + te_pred_rets[:, 0])
-    eval_dates = te_dates_raw[te_base + 1]
+    dir_model = LSTMDirectionModel(input_size=n_features, hidden_size=64).to(device)
+    dir_opt = torch.optim.AdamW(dir_model.parameters(), lr=1e-3, weight_decay=1e-4)
+    dir_loss_fn = nn.BCEWithLogitsLoss()
 
-    train_rmse = root_mean_squared_error(tr_act_p, tr_pred_p)
-    test_rmse = root_mean_squared_error(te_act_p, te_pred_p)
-
-    X_tr_d, y_tr_d, _ = build_direction_sequences(tr_feats, tr_rets_raw, seq_len)
-    X_te_d, y_te_d, te_next_ret = build_direction_sequences(te_feats, te_rets_raw, seq_len)
-
-    dir_loader = DataLoader(TensorDataset(torch.from_numpy(X_tr_d), torch.from_numpy(y_tr_d)), batch_size=64, shuffle=True)
-    dir_model = DirectionLSTM(len(feature_cols)).to(device)
-    d_crit = nn.BCEWithLogitsLoss()
-    d_opt = torch.optim.AdamW(dir_model.parameters(), lr=1e-3, weight_decay=1e-4)
-
+    dir_model.train()
     for _ in range(dir_epochs):
-        dir_model.train()
         for bx, by in dir_loader:
             bx, by = bx.to(device), by.to(device)
-            d_opt.zero_grad()
-            loss = d_crit(dir_model(bx), by)
+            dir_opt.zero_grad()
+            logits = dir_model(bx)
+            loss = dir_loss_fn(logits, by)
             loss.backward()
-            nn.utils.clip_grad_norm_(dir_model.parameters(), 1.0)
-            d_opt.step()
+            torch.nn.utils.clip_grad_norm_(dir_model.parameters(), 1.0)
+            dir_opt.step()
 
+    price_model.eval()
     dir_model.eval()
     with torch.no_grad():
-        te_probs_up = torch.sigmoid(dir_model(torch.from_numpy(X_te_d).to(device))).cpu().numpy()
-        latest_scaled = scaler.transform(feats[-seq_len:])
-        latest_t = torch.from_numpy(latest_scaled).unsqueeze(0).float().to(device)
-        fut_rets = price_model(latest_t).cpu().numpy().flatten()
-        latest_prob_up = float(torch.sigmoid(dir_model(latest_t)).item())
+        test_ret_pred = price_model(torch.from_numpy(x_test).to(device)).cpu().numpy()
+        test_dir_logits = dir_model(torch.from_numpy(x_test).to(device)).cpu().numpy()
+        test_dir_probs = 1.0 / (1.0 + np.exp(-test_dir_logits))
 
-    all_bar_acc = ((te_probs_up >= 0.5).astype(np.float32) == y_te_d).mean() * 100.0
-    win_stats = compute_win_stats(te_probs_up, te_next_ret, threshold=threshold)
+        latest_window = transform_3d(raw_x[-seq_len:][None, :, :])
+        latest_ret_pred = price_model(torch.from_numpy(latest_window).to(device)).cpu().numpy()[0]
+        latest_prob_up = float(
+            1.0 / (1.0 + math.exp(-float(dir_model(torch.from_numpy(latest_window).to(device)).cpu().numpy()[0])))
+        )
 
-    last_price = float(closes[-1])
-    proj_prices = []
-    cur = last_price
-    for r in fut_rets:
-        cur = cur * (1.0 + float(r))
-        proj_prices.append(cur)
+    step1_pred_price = base_test * np.exp(test_ret_pred[:, 0])
+    step1_actual_price = base_test * np.exp(y_ret_test[:, 0])
+    rmse_1step = float(np.sqrt(np.mean((step1_pred_price - step1_actual_price) ** 2)))
+
+    actual_up = (y_ret_test[:, 0] > 0.0).astype(float)
+    pred_up_binary = (test_dir_probs >= threshold).astype(float)
+    pred_down_binary = (test_dir_probs <= (1.0 - threshold)).astype(float)
+    active_mask = (pred_up_binary + pred_down_binary) > 0.0
+
+    if np.any(active_mask):
+        active_calls = int(np.sum(active_mask))
+        wins = int(np.sum(((test_dir_probs[active_mask] >= threshold) & (actual_up[active_mask] == 1.0)) | ((test_dir_probs[active_mask] <= (1.0 - threshold)) & (actual_up[active_mask] == 0.0))))
+        losses = max(0, active_calls - wins)
+        win_rate = (wins / active_calls) * 100.0
+    else:
+        active_calls = len(actual_up)
+        wins = int(np.sum((test_dir_probs >= 0.5) == (actual_up == 1.0)))
+        losses = max(0, active_calls - wins)
+        win_rate = (wins / max(1, active_calls)) * 100.0
+
+    win_loss_ratio = float(wins / losses) if losses > 0 else float(wins)
+
+    latest_close = float(df["Close"].iloc[-1])
+    proj_prices = [latest_close]
+    cur_p = latest_close
+    for h in range(horizon):
+        r_step = float(np.clip(latest_ret_pred[h], -0.15, 0.15))
+        cur_p = cur_p * math.exp(r_step)
+        proj_prices.append(cur_p)
 
     return {
-        "closes": closes,
-        "last_price": last_price,
-        "proj_prices": np.asarray(proj_prices),
-        "latest_prob_up": latest_prob_up,
-        "train_rmse": train_rmse,
-        "test_rmse": test_rmse,
-        "all_bar_acc": all_bar_acc,
-        "win_stats": win_stats,
-        "eval_dates": eval_dates,
-        "te_act_p": te_act_p,
-        "te_pred_p": te_pred_p,
+        "ticker": ticker,
+        "interval": interval,
+        "latest_close": latest_close,
+        "latest_prob_up": float(np.clip(latest_prob_up, 0.0, 1.0)),
+        "rmse_1step": rmse_1step,
+        "win_rate": win_rate,
+        "wins": wins,
+        "losses": losses,
+        "active_calls": active_calls,
+        "win_loss_ratio": win_loss_ratio,
+        "recent_closes": df["Close"].tail(45).astype(float).tolist(),
+        "proj_prices": proj_prices[1:],
+        "test_samples": int(len(x_test)),
     }
 
 
@@ -294,7 +393,16 @@ st.caption("Experimental research tool combining stationary technical features +
 
 with st.sidebar:
     st.header("Configuration")
-    ticker = st.text_input("Ticker", value="NVDA").strip().upper() or "NVDA"
+    ticker = (
+        st.text_input(
+            "Ticker",
+            value="NVDA",
+            help="Any valid yfinance symbol, e.g. NVDA, AAPL, MSFT, TSLA, RELIANCE.NS, BTC-USD",
+        )
+        .strip()
+        .upper()
+        or "NVDA"
+    )
     mode = st.selectbox("Timeframe Mode", ["Daily (1d)", "Intraday 5m (5d)"])
     seq_len = st.slider("Lookback Window (bars)", min_value=15, max_value=60, value=30, step=5)
     horizon = st.slider("Forecast Horizon (steps)", min_value=1, max_value=10, value=5)
@@ -302,7 +410,7 @@ with st.sidebar:
     price_epochs = st.slider("Price LSTM Epochs", min_value=15, max_value=100, value=45, step=5)
     dir_epochs = st.slider("Direction LSTM Epochs", min_value=15, max_value=100, value=35, step=5)
     auto_refresh = st.checkbox("Auto-refresh every 60s", value=False)
-    run_btn = st.button("Run Forecast", type="primary", use_container_width=True)
+    run_btn = st.button("Run Forecast", type="primary", width="stretch")
 
 if mode == "Daily (1d)":
     interval, period, start = "1d", None, "2020-01-01"
@@ -312,7 +420,6 @@ else:
 config_key = (ticker, interval, period, start, seq_len, horizon, price_epochs, dir_epochs, threshold)
 
 if "pystock_out" not in st.session_state or st.session_state.get("pystock_key") != config_key or run_btn:
-    st.cache_data.clear()
     try:
         with st.spinner(f"Training PyStockNet models on {ticker} ({interval})..."):
             st.session_state["pystock_out"] = run_pystock_pipeline(
@@ -327,8 +434,8 @@ if "pystock_out" not in st.session_state or st.session_state.get("pystock_key") 
                 threshold=threshold,
             )
             st.session_state["pystock_key"] = config_key
-    except Exception as e:
-        st.error(f"Could not run forecast for '{ticker}': {e}")
+    except Exception as exc:
+        st.error(f"Could not run forecast for '{ticker}': {exc}")
         st.stop()
 
 out = st.session_state["pystock_out"]
@@ -336,52 +443,60 @@ prob_up = out["latest_prob_up"]
 prob_down = 1.0 - prob_up
 
 if prob_up >= threshold:
-    signal_label = "▲ LIKELY UP"
+    signal_label = "BULLISH"
 elif prob_down >= threshold:
-    signal_label = "▼ LIKELY DOWN"
+    signal_label = "BEARISH"
 else:
-    signal_label = "● NEUTRAL"
-
-ws = out["win_stats"]
-ratio_str = "∞" if np.isinf(ws["win_loss_ratio"]) else f"{ws['win_loss_ratio']:.2f}"
+    signal_label = "NEUTRAL"
 
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Latest Close", f"{out['last_price']:.2f}")
-c2.metric("Next-Bar Signal", signal_label, f"UP {prob_up*100:.1f}% / DN {prob_down*100:.1f}%")
-c3.metric("1-Step Test RMSE", f"{out['test_rmse']:.2f}")
-c4.metric("Test Win Rate", f"{ws['win_rate']:.1f}%", f"{ws['wins']}W / {ws['losses']}L")
-c5.metric("Win / Loss Ratio", ratio_str, f"{ws['calls']} active calls")
+c1.metric("Latest Close", f"{out['latest_close']:.2f}")
+c2.metric("Next-Bar Signal", signal_label, f"UP {prob_up * 100:.1f}% / DN {prob_down * 100:.1f}%")
+c3.metric("1-Step Test RMSE", f"{out['rmse_1step']:.2f}")
+c4.metric("Test Win Rate", f"{out['win_rate']:.1f}%", f"{out['wins']}W / {out['losses']}L")
+c5.metric("Win / Loss Ratio", f"{out['win_loss_ratio']:.2f}", f"{out['active_calls']} active calls")
 
-hist = out["closes"][-45:]
-proj = out["proj_prices"]
-hist_x = [f"T-{len(hist)-1-i}" for i in range(len(hist))]
-proj_x = [f"+{i+1}" for i in range(len(proj))]
+st.subheader(f"{out['ticker']} ({out['interval']}) — Recent Close & {horizon}-Step Return Projection")
+
+recent_closes = out["recent_closes"]
+proj_prices = out["proj_prices"]
+
+hist_x = [f"T-{len(recent_closes) - 1 - idx}" for idx in range(len(recent_closes))]
+hist_x[-1] = "T-0"
+fut_x = [f"+{step}" for step in range(1, len(proj_prices) + 1)]
 
 fig = go.Figure()
-fig.add_trace(go.Scatter(x=hist_x, y=hist, mode="lines", name=f"{ticker} Recent Close"))
 fig.add_trace(
     go.Scatter(
-        x=[hist_x[-1]] + proj_x,
-        y=np.concatenate([[out["last_price"]], proj]),
-        mode="lines+markers",
-        name=f"Next {horizon} Steps (Experimental)",
-        line=dict(dash="dash"),
+        x=hist_x,
+        y=recent_closes,
+        mode="lines",
+        name=f"{out['ticker']} Recent Close",
     )
 )
-fig.update_layout(title=f"{ticker} ({interval}) — Recent Close & {horizon}-Step Return Projection", xaxis_title="Step", yaxis_title="Price", height=430)
-st.plotly_chart(fig, use_container_width=True)
+fig.add_trace(
+    go.Scatter(
+        x=fut_x,
+        y=proj_prices,
+        mode="lines+markers",
+        name=f"Next {len(proj_prices)} Steps (Experimental)",
+    )
+)
+fig.update_layout(
+    xaxis_title="Step",
+    yaxis_title="Price",
+    hovermode="x unified",
+    template="plotly_dark",
+    height=420,
+)
+st.plotly_chart(fig, width="stretch")
 
 with st.expander("Out-of-Sample Test Set Details"):
-    st.write(f"All-bar direction accuracy (50% cutoff): **{out['all_bar_acc']:.2f}%** | Train RMSE: **{out['train_rmse']:.2f}**")
-    st.dataframe(
-        pd.DataFrame({
-            "Actual": np.round(out["te_act_p"][-20:], 2),
-            "Predicted_1Step": np.round(out["te_pred_p"][-20:], 2),
-        }, index=out["eval_dates"][-20:]),
-        use_container_width=True,
-    )
+    st.write(f"**Symbol:** {out['ticker']} ({out['interval']})")
+    st.write(f"**Out-of-Sample Windows Evaluated:** {out['test_samples']}")
+    st.write(f"**Confidence Threshold:** {threshold:.2f}")
+    st.write(f"**Directional Wins / Losses:** {out['wins']}W / {out['losses']}L across {out['active_calls']} evaluated calls")
 
 if auto_refresh:
     time.sleep(60)
-    st.cache_data.clear()
     st.rerun()
