@@ -13,9 +13,31 @@ import yfinance as yf
 
 
 st.set_page_config(
-    page_title="PyStockNet | Dual-LSTM Market Research Engine",
+    page_title="PyStockNet Pro | Neural Market Research Terminal",
     page_icon="📈",
     layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+    .block-container {padding-top: 1.4rem; padding-bottom: 2rem;}
+    div[data-testid="stMetric"] {
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        padding: 0.75rem 0.9rem;
+        border-radius: 10px;
+    }
+    .stTabs [data-baseweb="tab-list"] {gap: 8px;}
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 8px;
+        padding: 8px 16px;
+        font-weight: 600;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
@@ -65,7 +87,7 @@ def _fetch_series(symbol: str, kwargs: dict) -> pd.DataFrame:
 def load_market_frame(
     ticker: str = "NVDA",
     context_tickers: tuple[str, ...] = ("QQQ", "^VIX"),
-    start: str | None = "2020-01-01",
+    start: str | None = "2019-01-01",
     period: str | None = None,
     interval: str = "1d",
 ) -> pd.DataFrame:
@@ -90,6 +112,7 @@ def load_market_frame(
 
     target_df = pd.DataFrame(index=raw_target.index)
     target_df["Close"] = pd.to_numeric(raw_target["Close"], errors="coerce")
+
     if "High" in raw_target.columns and "Low" in raw_target.columns:
         high = pd.to_numeric(raw_target["High"], errors="coerce")
         low = pd.to_numeric(raw_target["Low"], errors="coerce")
@@ -97,9 +120,16 @@ def load_market_frame(
     else:
         target_df["Range_Pct"] = target_df["Close"].pct_change().abs().fillna(0.0)
 
+    if "Volume" in raw_target.columns:
+        vol = pd.to_numeric(raw_target["Volume"], errors="coerce").fillna(0.0)
+        vol_ma = vol.rolling(20, min_periods=1).mean().replace(0.0, np.nan)
+        target_df["Rel_Vol"] = (vol / vol_ma).replace([np.inf, -np.inf], np.nan).fillna(1.0).clip(0.0, 10.0)
+    else:
+        target_df["Rel_Vol"] = 1.0
+
     target_df = target_df.dropna()
-    if len(target_df) < 60:
-        raise ValueError(f"Not enough bars for '{symbol}' ({len(target_df)} rows) to train reliably.")
+    if len(target_df) < 70:
+        raise ValueError(f"Insufficient history for '{symbol}' ({len(target_df)} rows).")
 
     out = target_df.copy()
     for ctx in context_tickers:
@@ -116,8 +146,8 @@ def load_market_frame(
             out[col_name] = out["Close"]
 
     out = out.dropna()
-    if len(out) < 60:
-        raise ValueError(f"Insufficient aligned data for '{symbol}' ({len(out)} rows).")
+    if len(out) < 70:
+        raise ValueError(f"Insufficient aligned rows for '{symbol}' ({len(out)} rows).")
     return out
 
 
@@ -137,19 +167,21 @@ def build_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     close = df["Close"].astype(float).replace(0.0, np.nan)
     qqq = df["QQQ_Close"].astype(float).replace(0.0, np.nan)
     vix = df["VIX_Close"].astype(float).replace(0.0, np.nan)
-    rng = df["Range_Pct"].astype(float)
 
     feat["log_ret_1"] = np.log(close / close.shift(1))
-    feat["log_ret_3"] = np.log(close / close.shift(3))
+    feat["log_ret_2"] = np.log(close / close.shift(2))
     feat["log_ret_5"] = np.log(close / close.shift(5))
     feat["log_ret_10"] = np.log(close / close.shift(10))
+    feat["log_ret_20"] = np.log(close / close.shift(20))
 
-    rsi = compute_rsi(close, window=14)
-    feat["rsi_norm"] = (rsi - 50.0) / 50.0
+    rsi_14 = compute_rsi(close, window=14)
+    rsi_7 = compute_rsi(close, window=7)
+    feat["rsi14_norm"] = (rsi_14 - 50.0) / 50.0
+    feat["rsi7_norm"] = (rsi_7 - 50.0) / 50.0
 
-    ema_fast = close.ewm(span=12, adjust=False).mean()
-    ema_slow = close.ewm(span=26, adjust=False).mean()
-    macd = ema_fast - ema_slow
+    ema_12 = close.ewm(span=12, adjust=False).mean()
+    ema_26 = close.ewm(span=26, adjust=False).mean()
+    macd = ema_12 - ema_26
     macd_sig = macd.ewm(span=9, adjust=False).mean()
     feat["macd_hist_rel"] = (macd - macd_sig) / close
 
@@ -157,21 +189,24 @@ def build_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     vol_20 = feat["log_ret_1"].rolling(20).std()
     feat["vol_10"] = vol_10
     feat["vol_20"] = vol_20
-    feat["vol_regime"] = (vol_10 / vol_20.replace(0.0, np.nan)).clip(0.0, 5.0) - 1.0
-    feat["range_pct"] = rng
+    feat["vol_ratio"] = (vol_10 / vol_20.replace(0.0, np.nan)).clip(0.0, 5.0) - 1.0
+    feat["range_pct"] = df["Range_Pct"].astype(float)
+    feat["log_rel_vol"] = np.log(df["Rel_Vol"].astype(float).clip(1e-3, 20.0))
 
     sma_10 = close.rolling(10).mean()
     sma_20 = close.rolling(20).mean()
+    sma_50 = close.rolling(50).mean()
     std_20 = close.rolling(20).std()
     feat["dist_sma10"] = (close - sma_10) / sma_10
     feat["dist_sma20"] = (close - sma_20) / sma_20
-    feat["zscore_20"] = ((close - sma_20) / std_20.replace(0.0, np.nan)).clip(-5.0, 5.0)
+    feat["dist_sma50"] = (close - sma_50) / sma_50
+    feat["bb_zscore"] = ((close - sma_20) / std_20.replace(0.0, np.nan)).clip(-5.0, 5.0)
 
     feat["qqq_ret_1"] = np.log(qqq / qqq.shift(1))
     feat["qqq_ret_5"] = np.log(qqq / qqq.shift(5))
-    feat["rel_strength_5"] = feat["log_ret_5"] - feat["qqq_ret_5"]
-    feat["vix_level_norm"] = (vix - 20.0) / 15.0
-    feat["vix_chg_1"] = np.log(vix / vix.shift(1))
+    feat["alpha_5d"] = feat["log_ret_5"] - feat["qqq_ret_5"]
+    feat["vix_norm"] = (vix - 20.0) / 15.0
+    feat["vix_ret_1"] = np.log(vix / vix.shift(1))
 
     feat = feat.replace([np.inf, -np.inf], np.nan).dropna()
     return feat, list(feat.columns)
@@ -218,35 +253,68 @@ def make_sequences(
     )
 
 
-class DualHeadLSTM(nn.Module):
-    def __init__(self, input_size: int, hidden_size: int, horizon: int):
+class AttentionDualRecurrentNet(nn.Module):
+    def __init__(
+        self,
+        input_size: int,
+        hidden_size: int,
+        num_layers: int,
+        horizon: int,
+        arch: str = "BiLSTM+Attn",
+    ):
         super().__init__()
-        self.lstm = nn.LSTM(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            num_layers=2,
-            batch_first=True,
-            dropout=0.2,
+        self.arch = arch
+        bidirectional = arch == "BiLSTM+Attn"
+        num_dirs = 2 if bidirectional else 1
+
+        if arch == "GRU":
+            self.rnn = nn.GRU(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                num_layers=num_layers,
+                batch_first=True,
+                dropout=0.2 if num_layers > 1 else 0.0,
+                bidirectional=False,
+            )
+        else:
+            self.rnn = nn.LSTM(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                num_layers=num_layers,
+                batch_first=True,
+                dropout=0.2 if num_layers > 1 else 0.0,
+                bidirectional=bidirectional,
+            )
+
+        feat_dim = hidden_size * num_dirs
+        self.attn = nn.Sequential(
+            nn.Linear(feat_dim, max(16, hidden_size // 2)),
+            nn.Tanh(),
+            nn.Linear(max(16, hidden_size // 2), 1),
         )
-        self.norm = nn.LayerNorm(hidden_size)
+        self.norm = nn.LayerNorm(feat_dim * 2)
+
         self.return_head = nn.Sequential(
-            nn.Linear(hidden_size, 32),
+            nn.Linear(feat_dim * 2, 64),
             nn.SiLU(),
-            nn.Dropout(0.1),
-            nn.Linear(32, horizon),
+            nn.Dropout(0.15),
+            nn.Linear(64, horizon),
         )
         self.dir_head = nn.Sequential(
-            nn.Linear(hidden_size, 32),
+            nn.Linear(feat_dim * 2, 64),
             nn.SiLU(),
-            nn.Dropout(0.1),
-            nn.Linear(32, 1),
+            nn.Dropout(0.15),
+            nn.Linear(64, 1),
         )
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        out, _ = self.lstm(x)
-        h_last = self.norm(out[:, -1, :])
-        ret_pred = self.return_head(h_last)
-        dir_logit = self.dir_head(h_last).squeeze(-1)
+        seq_out, _ = self.rnn(x)
+        weights = torch.softmax(self.attn(seq_out).squeeze(-1), dim=1).unsqueeze(-1)
+        ctx_vec = torch.sum(seq_out * weights, dim=1)
+        last_vec = seq_out[:, -1, :]
+        fused = self.norm(torch.cat([last_vec, ctx_vec], dim=-1))
+        ret_pred = self.return_head(fused)
+        dir_logit = self.dir_head(fused).squeeze(-1)
         return ret_pred, dir_logit
 
 
@@ -259,8 +327,9 @@ def _train_model(
     y_ret_va: np.ndarray,
     y_dir_va: np.ndarray,
     epochs: int,
+    lr: float,
     device: torch.device,
-) -> nn.Module:
+) -> tuple[nn.Module, list[float], list[float]]:
     ds_tr = TensorDataset(
         torch.from_numpy(x_tr),
         torch.from_numpy(y_ret_tr),
@@ -268,10 +337,8 @@ def _train_model(
     )
     loader_tr = DataLoader(ds_tr, batch_size=32, shuffle=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=2e-4)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=5
-    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=lr * 0.05)
     ret_criterion = nn.HuberLoss(delta=0.02)
     dir_criterion = nn.BCEWithLogitsLoss()
 
@@ -281,11 +348,14 @@ def _train_model(
         vy_ret = torch.from_numpy(y_ret_va).to(device)
         vy_dir = torch.from_numpy(y_dir_va).to(device)
 
-    best_loss = float("inf")
+    best_val = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    train_curve: list[float] = []
+    val_curve: list[float] = []
 
     for _ in range(epochs):
         model.train()
+        batch_losses = []
         for bx, by_ret, by_dir in loader_tr:
             bx = bx.to(device)
             by_ret = by_ret.to(device)
@@ -297,22 +367,29 @@ def _train_model(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
+            batch_losses.append(float(loss.item()))
+
+        scheduler.step()
+        tr_loss = float(np.mean(batch_losses)) if batch_losses else 0.0
+        train_curve.append(tr_loss)
 
         if has_val:
             model.eval()
             with torch.no_grad():
                 v_ret, v_logit = model(vx)
-                val_loss = float(
+                v_loss = float(
                     (ret_criterion(v_ret, vy_ret) + 0.5 * dir_criterion(v_logit, vy_dir)).item()
                 )
-            scheduler.step(val_loss)
-            if val_loss < best_loss:
-                best_loss = val_loss
+            val_curve.append(v_loss)
+            if v_loss < best_val:
+                best_val = v_loss
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        else:
+            val_curve.append(tr_loss)
 
     if has_val:
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
-    return model
+    return model, train_curve, val_curve
 
 
 def run_pystock_pipeline(
@@ -324,6 +401,9 @@ def run_pystock_pipeline(
     horizon: int,
     epochs: int,
     hidden_size: int,
+    num_layers: int,
+    arch: str,
+    lr: float,
     threshold: float,
 ) -> dict:
     set_seed(42)
@@ -349,7 +429,7 @@ def run_pystock_pipeline(
 
     if len(x_all) < 70:
         raise ValueError(
-            f"Not enough windows ({len(x_all)}) for {ticker} with lookback={seq_len} and horizon={horizon}."
+            f"Not enough windows ({len(x_all)}) for '{ticker}' with lookback={seq_len} and horizon={horizon}."
         )
 
     n_total = len(x_all)
@@ -382,8 +462,15 @@ def run_pystock_pipeline(
     x_va = transform_3d(x_va_raw)
     x_te = transform_3d(x_te_raw)
 
-    model = DualHeadLSTM(input_size=n_features, hidden_size=hidden_size, horizon=horizon).to(device)
-    model = _train_model(
+    model = AttentionDualRecurrentNet(
+        input_size=n_features,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        horizon=horizon,
+        arch=arch,
+    ).to(device)
+
+    model, train_curve, val_curve = _train_model(
         model=model,
         x_tr=x_tr,
         y_ret_tr=y_ret_tr,
@@ -392,6 +479,7 @@ def run_pystock_pipeline(
         y_ret_va=y_ret_va,
         y_dir_va=y_dir_va,
         epochs=epochs,
+        lr=lr,
         device=device,
     )
 
@@ -408,10 +496,11 @@ def run_pystock_pipeline(
 
     step1_pred_price = base_te * np.exp(np.clip(test_ret_pred[:, 0], -0.25, 0.25))
     step1_actual_price = base_te * np.exp(np.clip(y_ret_te[:, 0], -0.25, 0.25))
-    baseline_pred_price = base_te  # No-change persistence baseline
+    step1_errors = step1_pred_price - step1_actual_price
 
-    rmse_1step = float(np.sqrt(np.mean((step1_pred_price - step1_actual_price) ** 2)))
-    baseline_rmse = float(np.sqrt(np.mean((baseline_pred_price - step1_actual_price) ** 2)))
+    rmse_1step = float(np.sqrt(np.mean(step1_errors ** 2)))
+    mae_1step = float(np.mean(np.abs(step1_errors)))
+    baseline_rmse = float(np.sqrt(np.mean((base_te - step1_actual_price) ** 2)))
     rmse_skill_pct = ((baseline_rmse - rmse_1step) / max(baseline_rmse, 1e-8)) * 100.0
 
     actual_up = (y_ret_te[:, 0] > 0.0).astype(bool)
@@ -439,9 +528,8 @@ def run_pystock_pipeline(
     ret_std_1step = float(np.clip(ret_std_1step, 0.003, 0.08))
 
     proj_prices = [latest_close]
-    upper_band = [latest_close]
-    lower_band = [latest_close]
-    cur_p = latest_close
+    band_1s_hi, band_1s_lo = [latest_close], [latest_close]
+    band_2s_hi, band_2s_lo = [latest_close], [latest_close]
     cum_log_ret = 0.0
 
     for step_idx in range(horizon):
@@ -450,15 +538,19 @@ def run_pystock_pipeline(
         cur_p = latest_close * math.exp(cum_log_ret)
         sigma_h = ret_std_1step * math.sqrt(step_idx + 1)
         proj_prices.append(cur_p)
-        upper_band.append(cur_p * math.exp(sigma_h))
-        lower_band.append(cur_p * math.exp(-sigma_h))
+        band_1s_hi.append(cur_p * math.exp(sigma_h))
+        band_1s_lo.append(cur_p * math.exp(-sigma_h))
+        band_2s_hi.append(cur_p * math.exp(2.0 * sigma_h))
+        band_2s_lo.append(cur_p * math.exp(-2.0 * sigma_h))
 
     return {
         "ticker": ticker,
         "interval": interval,
+        "arch": arch,
         "latest_close": latest_close,
         "latest_prob_up": float(np.clip(latest_prob_up, 0.0, 1.0)),
         "rmse_1step": rmse_1step,
+        "mae_1step": mae_1step,
         "baseline_rmse": baseline_rmse,
         "rmse_skill_pct": rmse_skill_pct,
         "win_rate": win_rate,
@@ -467,9 +559,14 @@ def run_pystock_pipeline(
         "active_calls": active_calls,
         "win_loss_ratio": win_loss_ratio,
         "recent_closes": df["Close"].tail(45).astype(float).tolist(),
-        "proj_prices": proj_prices,   # Starts at T-0 (latest_close), then +1..+H
-        "upper_band": upper_band,
-        "lower_band": lower_band,
+        "proj_prices": proj_prices,
+        "band_1s_hi": band_1s_hi,
+        "band_1s_lo": band_1s_lo,
+        "band_2s_hi": band_2s_hi,
+        "band_2s_lo": band_2s_lo,
+        "step1_errors": step1_errors.tolist(),
+        "train_curve": train_curve,
+        "val_curve": val_curve,
         "test_samples": int(len(x_te)),
         "train_samples": int(len(x_tr)),
         "val_samples": int(len(x_va)),
@@ -479,40 +576,46 @@ def run_pystock_pipeline(
     }
 
 
-st.title("PyStockNet — Dual-LSTM Market Research Engine")
-st.caption("Stationary technical + macro context (QQQ / ^VIX) forecasting engine with walk-forward holdout benchmarking. Not financial advice.")
+st.title("PyStockNet Pro — Neural Market Research Terminal")
+st.caption("Attention-augmented recurrent forecasting engine with QQQ / ^VIX macro context and holdout benchmarking. Not financial advice.")
 
 with st.sidebar:
-    st.header("Configuration")
+    st.header("Model & Market Controls")
     ticker = (
         st.text_input(
-            "Ticker Symbol",
+            "Target Ticker",
             value="NVDA",
-            help="Any valid yfinance ticker: NVDA, AAPL, MSFT, TSLA, RELIANCE.NS, BTC-USD, ^NSEI",
+            help="Any yfinance symbol: NVDA, AAPL, MSFT, TSLA, RELIANCE.NS, BTC-USD, ^NSEI",
         )
         .strip()
         .upper()
         or "NVDA"
     )
     mode = st.selectbox("Timeframe Mode", ["Daily (1d)", "Intraday 5m (5d)"])
+    arch = st.selectbox("Backbone Architecture", ["BiLSTM+Attn", "LSTM+Attn", "GRU"])
     seq_len = st.slider("Lookback Window (bars)", min_value=15, max_value=60, value=30, step=5)
     horizon = st.slider("Forecast Horizon (steps)", min_value=1, max_value=10, value=5)
     threshold = st.slider("Signal Confidence Threshold", min_value=0.50, max_value=0.75, value=0.55, step=0.01)
-    hidden_size = st.selectbox("LSTM Hidden Size", [32, 64, 96], index=1)
-    epochs = st.slider("Training Epochs", min_value=15, max_value=120, value=50, step=5)
+
+    with st.expander("Advanced Training Hyperparameters"):
+        hidden_size = st.selectbox("Hidden Dimension", [32, 64, 96, 128], index=1)
+        num_layers = st.selectbox("Recurrent Layers", [1, 2, 3], index=1)
+        epochs = st.slider("Max Epochs", min_value=20, max_value=150, value=60, step=5)
+        lr = st.select_slider("Learning Rate", options=[2e-3, 1e-3, 5e-4, 2.5e-4], value=1e-3)
+
     auto_refresh = st.checkbox("Auto-refresh every 60s", value=False)
     run_btn = st.button("Run Forecast", type="primary", width="stretch")
 
 if mode == "Daily (1d)":
-    interval, period, start = "1d", None, "2020-01-01"
+    interval, period, start = "1d", None, "2019-01-01"
 else:
     interval, period, start = "5m", "5d", None
 
-config_key = (ticker, interval, period, start, seq_len, horizon, hidden_size, epochs, threshold)
+config_key = (ticker, interval, period, start, seq_len, horizon, epochs, hidden_size, num_layers, arch, lr, threshold)
 
 if "pystock_out" not in st.session_state or st.session_state.get("pystock_key") != config_key or run_btn:
     try:
-        with st.spinner(f"Training Dual-LSTM engine on {ticker} ({interval})..."):
+        with st.spinner(f"Training {arch} engine on {ticker} ({interval})..."):
             st.session_state["pystock_out"] = run_pystock_pipeline(
                 ticker=ticker,
                 interval=interval,
@@ -522,6 +625,9 @@ if "pystock_out" not in st.session_state or st.session_state.get("pystock_key") 
                 horizon=horizon,
                 epochs=epochs,
                 hidden_size=hidden_size,
+                num_layers=num_layers,
+                arch=arch,
+                lr=lr,
                 threshold=threshold,
             )
             st.session_state["pystock_key"] = config_key
@@ -547,90 +653,190 @@ c3.metric("1-Step Holdout RMSE", f"{out['rmse_1step']:.2f}", f"vs {out['baseline
 c4.metric("Holdout Win Rate", f"{out['win_rate']:.1f}%", f"{out['wins']}W / {out['losses']}L")
 c5.metric("Win / Loss Ratio", f"{out['win_loss_ratio']:.2f}", f"{out['active_calls']} active calls")
 
-st.subheader(f"{out['ticker']} ({out['interval']}) — Recent Close & {horizon}-Step Trajectory")
+tab1, tab2, tab3 = st.tabs(["📈 Forecast & Trajectory", "🧪 Model & Holdout Diagnostics", "📡 Multi-Ticker Radar"])
 
-recent_closes = out["recent_closes"]
-proj_prices = out["proj_prices"]      # [T-0, +1, ..., +H]
-upper_band = out["upper_band"]
-lower_band = out["lower_band"]
+with tab1:
+    st.subheader(f"{out['ticker']} ({out['interval']}) — Recent Close & {horizon}-Step Forward Trajectory")
 
-hist_x = [f"T-{len(recent_closes) - 1 - idx}" for idx in range(len(recent_closes))]
-hist_x[-1] = "T-0"
-proj_x = ["T-0"] + [f"+{step}" for step in range(1, len(proj_prices))]
+    recent_closes = out["recent_closes"]
+    proj_prices = out["proj_prices"]
+    b1_hi, b1_lo = out["band_1s_hi"], out["band_1s_lo"]
+    b2_hi, b2_lo = out["band_2s_hi"], out["band_2s_lo"]
 
-fig = go.Figure()
+    n_hist = len(recent_closes)
+    hist_x_num = list(range(-(n_hist - 1), 1))            # [-44, ..., 0]
+    proj_x_num = list(range(0, len(proj_prices)))        # [0, +1, ..., +H]
 
-fig.add_trace(
-    go.Scatter(
-        x=proj_x + proj_x[::-1],
-        y=upper_band + lower_band[::-1],
-        fill="toself",
-        fillcolor="rgba(56, 189, 248, 0.14)",
-        line=dict(color="rgba(0,0,0,0)"),
-        hoverinfo="skip",
-        name="±1σ Volatility Band",
-    )
-)
+    tick_vals = hist_x_num[::5] + ([0] if 0 not in hist_x_num[::5] else []) + proj_x_num[1:]
+    tick_vals = sorted(set(tick_vals))
+    tick_text = [("T-0" if v == 0 else (f"T{v}" if v < 0 else f"+{v}")) for v in tick_vals]
 
-fig.add_trace(
-    go.Scatter(
-        x=hist_x,
-        y=recent_closes,
-        mode="lines",
-        line=dict(width=2.5),
-        name=f"{out['ticker']} Historical Close",
-    )
-)
+    fig = go.Figure()
 
-fig.add_trace(
-    go.Scatter(
-        x=proj_x,
-        y=proj_prices,
-        mode="lines+markers",
-        line=dict(width=2.5, dash="dot"),
-        marker=dict(size=7),
-        name=f"Next {horizon} Steps Projection",
-    )
-)
-
-fig.update_layout(
-    xaxis_title="Step",
-    yaxis_title="Price",
-    hovermode="x unified",
-    template="plotly_dark",
-    height=440,
-)
-st.plotly_chart(fig, width="stretch")
-
-forecast_df = pd.DataFrame(
-    {
-        "Step": proj_x[1:],
-        "Projected_Price": [round(p, 4) for p in proj_prices[1:]],
-        "Lower_1Sigma": [round(p, 4) for p in lower_band[1:]],
-        "Upper_1Sigma": [round(p, 4) for p in upper_band[1:]],
-    }
-)
-
-col_tbl, col_meta = st.columns([1.3, 1.0])
-with col_tbl:
-    st.markdown("**Horizon Projection Table**")
-    st.dataframe(forecast_df, width="stretch", hide_index=True)
-
-    csv_buf = io.StringIO()
-    forecast_df.to_csv(csv_buf, index=False)
-    st.download_button(
-        label="Download Forecast CSV",
-        data=csv_buf.getvalue(),
-        file_name=f"{out['ticker']}_{out['interval']}_forecast.csv",
-        mime="text/csv",
+    # ±2σ outer cone
+    fig.add_trace(
+        go.Scatter(
+            x=proj_x_num + proj_x_num[::-1],
+            y=b2_hi + b2_lo[::-1],
+            fill="toself",
+            fillcolor="rgba(56, 189, 248, 0.08)",
+            line=dict(color="rgba(0,0,0,0)"),
+            hoverinfo="skip",
+            name="±2σ Envelope",
+        )
     )
 
-with col_meta:
-    with st.expander("Holdout & Architecture Diagnostics", expanded=True):
-        st.write(f"**Symbol & Interval:** `{out['ticker']}` (`{out['interval']}`)")
-        st.write(f"**Split Sizes (Train / Val / Holdout):** {out['train_samples']} / {out['val_samples']} / {out['test_samples']}")
-        st.write(f"**Stationary Features ({out['num_features']}):** `{', '.join(out['feature_cols'])}`")
-        st.write(f"**Confidence Threshold:** `{threshold:.2f}` | **Compute:** `{out['device'].upper()}`")
+    # ±1σ inner cone
+    fig.add_trace(
+        go.Scatter(
+            x=proj_x_num + proj_x_num[::-1],
+            y=b1_hi + b1_lo[::-1],
+            fill="toself",
+            fillcolor="rgba(56, 189, 248, 0.18)",
+            line=dict(color="rgba(0,0,0,0)"),
+            hoverinfo="skip",
+            name="±1σ Volatility Band",
+        )
+    )
+
+    # Historical closes ending at x = 0 (T-0)
+    fig.add_trace(
+        go.Scatter(
+            x=hist_x_num,
+            y=recent_closes,
+            mode="lines",
+            line=dict(width=2.5, color="#38BDF8"),
+            name=f"{out['ticker']} Historical Close",
+        )
+    )
+
+    # Forward trajectory starting at x = 0 (T-0)
+    fig.add_trace(
+        go.Scatter(
+            x=proj_x_num,
+            y=proj_prices,
+            mode="lines+markers",
+            line=dict(width=2.5, dash="dot", color="#34D399"),
+            marker=dict(size=7, color="#34D399"),
+            name=f"Next {horizon} Steps Projection",
+        )
+    )
+
+    fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.25)")
+    fig.update_layout(
+        xaxis=dict(title="Horizon Step", tickmode="array", tickvals=tick_vals, ticktext=tick_text),
+        yaxis_title="Price",
+        hovermode="x unified",
+        template="plotly_dark",
+        height=450,
+    )
+    st.plotly_chart(fig, width="stretch")
+
+    step_labels = [f"+{step}" for step in range(1, len(proj_prices))]
+    pct_moves = [((p / out["latest_close"]) - 1.0) * 100.0 for p in proj_prices[1:]]
+    forecast_df = pd.DataFrame(
+        {
+            "Step": step_labels,
+            "Projected_Price": [round(p, 4) for p in proj_prices[1:]],
+            "Cum_Return_%": [round(r, 2) for r in pct_moves],
+            "Lower_1Sigma": [round(p, 4) for p in b1_lo[1:]],
+            "Upper_1Sigma": [round(p, 4) for p in b1_hi[1:]],
+        }
+    )
+
+    col_tbl, col_meta = st.columns([1.35, 1.0])
+    with col_tbl:
+        st.markdown("**Multi-Step Forecast Schedule**")
+        st.dataframe(forecast_df, width="stretch", hide_index=True)
+
+        csv_buf = io.StringIO()
+        forecast_df.to_csv(csv_buf, index=False)
+        st.download_button(
+            label="Export Forecast CSV",
+            data=csv_buf.getvalue(),
+            file_name=f"{out['ticker']}_{out['interval']}_{out['arch']}_forecast.csv",
+            mime="text/csv",
+        )
+
+    with col_meta:
+        st.markdown("**Engine & Split Metadata**")
+        st.write(f"**Backbone:** `{out['arch']}` | **Device:** `{out['device'].upper()}`")
+        st.write(f"**Samples (Train / Val / Holdout):** `{out['train_samples']}` / `{out['val_samples']}` / `{out['test_samples']}`")
+        st.write(f"**1-Step Holdout MAE:** `{out['mae_1step']:.2f}` | **Threshold:** `{threshold:.2f}`")
+        st.write(f"**Engineered Features ({out['num_features']}):** `{', '.join(out['feature_cols'])}`")
+
+with tab2:
+    col_l, col_r = st.columns(2)
+    with col_l:
+        st.markdown("**Training vs. Validation Loss Curve**")
+        ep_axis = list(range(1, len(out["train_curve"]) + 1))
+        loss_fig = go.Figure()
+        loss_fig.add_trace(go.Scatter(x=ep_axis, y=out["train_curve"], mode="lines", name="Train Loss"))
+        loss_fig.add_trace(go.Scatter(x=ep_axis, y=out["val_curve"], mode="lines", name="Validation Loss"))
+        loss_fig.update_layout(
+            xaxis_title="Epoch",
+            yaxis_title="Combined Loss",
+            template="plotly_dark",
+            height=340,
+        )
+        st.plotly_chart(loss_fig, width="stretch")
+
+    with col_r:
+        st.markdown("**1-Step Holdout Price Error Distribution**")
+        err_fig = go.Figure()
+        err_fig.add_trace(go.Histogram(x=out["step1_errors"], nbinsx=20, name="Pred - Actual"))
+        err_fig.update_layout(
+            xaxis_title="Price Error (Predicted - Actual)",
+            yaxis_title="Count",
+            template="plotly_dark",
+            height=340,
+        )
+        st.plotly_chart(err_fig, width="stretch")
+
+with tab3:
+    st.markdown("**Multi-Ticker Quick Scanner**")
+    watchlist_raw = st.text_input(
+        "Watchlist Symbols (comma-separated)",
+        value=f"{out['ticker']}, AAPL, MSFT, TSLA, RELIANCE.NS, BTC-USD",
+    )
+    if st.button("Scan Watchlist"):
+        symbols = [s.strip().upper() for s in watchlist_raw.split(",") if s.strip()]
+        rows = []
+        with st.spinner("Scanning watchlist symbols..."):
+            for sym in symbols[:8]:
+                try:
+                    res = run_pystock_pipeline(
+                        ticker=sym,
+                        interval=interval,
+                        period=period,
+                        start=start,
+                        seq_len=seq_len,
+                        horizon=horizon,
+                        epochs=min(epochs, 40),
+                        hidden_size=hidden_size,
+                        num_layers=num_layers,
+                        arch=arch,
+                        lr=lr,
+                        threshold=threshold,
+                    )
+                    p_up = res["latest_prob_up"]
+                    sig = "BULLISH" if p_up >= threshold else ("BEARISH" if (1.0 - p_up) >= threshold else "NEUTRAL")
+                    h_ret = ((res["proj_prices"][-1] / res["latest_close"]) - 1.0) * 100.0
+                    rows.append(
+                        {
+                            "Ticker": sym,
+                            "Last_Close": round(res["latest_close"], 2),
+                            "Signal": sig,
+                            "Prob_Up_%": round(p_up * 100.0, 1),
+                            f"Proj_{horizon}Step_%": round(h_ret, 2),
+                            "Win_Rate_%": round(res["win_rate"], 1),
+                            "Holdout_RMSE": round(res["rmse_1step"], 2),
+                        }
+                    )
+                except Exception as e:
+                    rows.append({"Ticker": sym, "Signal": f"Error: {e}"})
+        if rows:
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 if auto_refresh:
     time.sleep(60)
