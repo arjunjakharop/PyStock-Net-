@@ -1,6 +1,6 @@
+import html
 import io
 import math
-import time
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -13,27 +13,58 @@ import yfinance as yf
 
 
 st.set_page_config(
-    page_title="PyStockNet Pro | Neural Market Research Terminal",
-    page_icon="📈",
-    layout="wide",
-    initial_sidebar_state="expanded",
+    page_title="PyStockNet | Market Research",
+    layout="centered",
+    initial_sidebar_state="auto",
 )
 
 st.markdown(
     """
     <style>
-    .block-container {padding-top: 1.4rem; padding-bottom: 2rem;}
-    div[data-testid="stMetric"] {
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        padding: 0.75rem 0.9rem;
-        border-radius: 10px;
+    .signal-hero {
+        background: linear-gradient(115deg, #111827 0%, #2447B8 54%, #087F8C 100%);
+        border-radius: 22px;
+        color: #F8FAFC;
+        margin: 0.75rem 0 1rem;
+        padding: clamp(1.25rem, 4vw, 2.25rem);
+        box-shadow: 0 14px 34px rgba(30, 58, 138, 0.18);
     }
-    .stTabs [data-baseweb="tab-list"] {gap: 8px;}
-    .stTabs [data-baseweb="tab"] {
-        border-radius: 8px;
-        padding: 8px 16px;
-        font-weight: 600;
+    .signal-hero-row {
+        align-items: flex-end;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+        justify-content: space-between;
+    }
+    .signal-hero-kicker {
+        color: rgba(248, 250, 252, 0.78);
+        font-size: 0.78rem;
+        font-weight: 650;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+    }
+    .signal-hero-title {
+        color: #FFFFFF;
+        font-size: clamp(1.8rem, 5vw, 2.8rem);
+        font-weight: 750;
+        line-height: 1.08;
+        margin: 0.45rem 0;
+    }
+    .signal-hero-symbol {
+        color: rgba(248, 250, 252, 0.88);
+        font-size: 1rem;
+        font-weight: 550;
+    }
+    .signal-hero-score {
+        color: #FFFFFF;
+        font-size: clamp(1.15rem, 3vw, 1.5rem);
+        font-weight: 700;
+    }
+    .signal-hero-note {
+        color: rgba(248, 250, 252, 0.78);
+        font-size: 0.82rem;
+        margin-top: 1rem;
+        max-width: 46rem;
     }
     </style>
     """,
@@ -90,6 +121,7 @@ def load_market_frame(
     start: str | None = "2019-01-01",
     period: str | None = None,
     interval: str = "1d",
+    refresh_id: int = 0,
 ) -> pd.DataFrame:
     symbol = ticker.strip().upper()
     if not symbol:
@@ -149,6 +181,79 @@ def load_market_frame(
     if len(out) < 70:
         raise ValueError(f"Insufficient aligned rows for '{symbol}' ({len(out)} rows).")
     return out
+
+
+@st.cache_data(ttl=300, show_spinner=False, max_entries=64)
+def search_instruments(query: str) -> list[dict[str, str]]:
+    cleaned_query = query.strip()
+    if not cleaned_query:
+        return []
+
+    search = yf.Search(
+        cleaned_query,
+        max_results=10,
+        news_count=0,
+        lists_count=0,
+        include_cb=False,
+        enable_fuzzy_query=True,
+        raise_errors=True,
+    )
+    results = []
+    for quote in search.quotes or []:
+        if quote.get("quoteType") != "EQUITY" or not quote.get("symbol"):
+            continue
+        symbol = str(quote["symbol"])
+        results.append(
+            {
+                "symbol": symbol,
+                "name": str(quote.get("shortname") or quote.get("longname") or symbol),
+                "exchange": str(quote.get("exchangeDisp") or quote.get("exchange") or "Market"),
+            }
+        )
+    return results
+
+
+@st.cache_data(ttl=60, show_spinner=False, max_entries=128)
+def load_latest_quote(ticker: str, interval: str) -> dict[str, float | str | None]:
+    symbol = ticker.strip().upper()
+    period = "5d" if interval == "1d" else "1d"
+    quote_frame = _fetch_series(
+        symbol,
+        {"interval": interval, "period": period, "auto_adjust": True, "progress": False},
+    )
+    if quote_frame.empty or "Close" not in quote_frame.columns:
+        raise ValueError(f"No recent quote returned for '{symbol}'.")
+
+    closes = pd.to_numeric(quote_frame["Close"], errors="coerce").dropna()
+    if closes.empty:
+        raise ValueError(f"No valid recent price returned for '{symbol}'.")
+
+    latest = float(closes.iloc[-1])
+    previous = float(closes.iloc[-2]) if len(closes) > 1 else None
+    change_pct = ((latest / previous) - 1.0) * 100.0 if previous else None
+    return {
+        "price": latest,
+        "change_pct": change_pct,
+        "bar_time": quote_frame.index[-1].strftime(
+            "%Y-%m-%d" if interval == "1d" else "%Y-%m-%d %H:%M"
+        ),
+    }
+
+
+@st.fragment(run_every="60s")
+def render_live_quote(ticker: str, interval: str) -> None:
+    try:
+        quote = load_latest_quote(ticker, interval)
+    except Exception as exc:
+        st.warning(f"Latest quote unavailable: {exc}")
+        return
+
+    delta = f"{quote['change_pct']:+.2f}%" if quote["change_pct"] is not None else None
+    st.metric("Latest provider quote", f"{quote['price']:.2f}", delta)
+    st.caption(
+        f"Last available bar: {quote['bar_time']} · refreshes every minute while open. "
+        "Yahoo Finance data may be delayed; this is not an exchange-guaranteed live feed."
+    )
 
 
 def compute_rsi(series: pd.Series, window: int = 14) -> pd.Series:
@@ -352,6 +457,8 @@ def _train_model(
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     train_curve: list[float] = []
     val_curve: list[float] = []
+    epochs_without_improvement = 0
+    patience = 12
 
     for _ in range(epochs):
         model.train()
@@ -384,6 +491,11 @@ def _train_model(
             if v_loss < best_val:
                 best_val = v_loss
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                epochs_without_improvement = 0
+            else:
+                epochs_without_improvement += 1
+                if epochs_without_improvement >= patience:
+                    break
         else:
             val_curve.append(tr_loss)
 
@@ -392,6 +504,7 @@ def _train_model(
     return model, train_curve, val_curve
 
 
+@st.cache_data(ttl=300, show_spinner=False, max_entries=64)
 def run_pystock_pipeline(
     ticker: str,
     interval: str,
@@ -404,8 +517,9 @@ def run_pystock_pipeline(
     num_layers: int,
     arch: str,
     lr: float,
-    threshold: float,
+    refresh_id: int = 0,
 ) -> dict:
+    # This argument participates in Streamlit's cache key for explicit reruns.
     set_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -415,6 +529,7 @@ def run_pystock_pipeline(
         start=start,
         period=period,
         interval=interval,
+        refresh_id=refresh_id,
     )
     feat_df, feature_cols = build_features(df)
     aligned_close = df.loc[feat_df.index, "Close"].to_numpy(dtype=np.float32)
@@ -433,20 +548,29 @@ def run_pystock_pipeline(
         )
 
     n_total = len(x_all)
-    test_size = max(15, int(n_total * 0.15))
-    val_size = max(10, int(n_total * 0.15))
-    train_end = n_total - test_size - val_size
-    val_end = n_total - test_size
+    train_boundary = int(n_total * 0.70)
+    val_boundary = int(n_total * 0.85)
+    purge = horizon
+    train_end = train_boundary - purge
+    val_start = train_boundary
+    val_end = val_boundary - purge
+    test_start = val_boundary
 
-    if train_end < 30:
-        train_end = max(20, int(n_total * 0.7))
-        val_end = max(train_end + 5, int(n_total * 0.85))
-        test_size = max(5, n_total - val_end)
+    if train_end < 30 or val_end - val_start < 5 or n_total - test_start < 10:
+        raise ValueError(
+            "Not enough forecast windows after leaving horizon-sized gaps between data splits. "
+            "Use a shorter forecast horizon or a longer history."
+        )
 
-    x_tr_raw, x_va_raw, x_te_raw = x_all[:train_end], x_all[train_end:val_end], x_all[val_end:]
-    y_ret_tr, y_ret_va, y_ret_te = y_ret_all[:train_end], y_ret_all[train_end:val_end], y_ret_all[val_end:]
-    y_dir_tr, y_dir_va, y_dir_te = y_dir_all[:train_end], y_dir_all[train_end:val_end], y_dir_all[val_end:]
-    base_te = base_prices_all[val_end:]
+    x_tr_raw = x_all[:train_end]
+    x_va_raw = x_all[val_start:val_end]
+    x_te_raw = x_all[test_start:]
+    y_ret_tr = y_ret_all[:train_end]
+    y_ret_va = y_ret_all[val_start:val_end]
+    y_ret_te = y_ret_all[test_start:]
+    y_dir_tr = y_dir_all[:train_end]
+    y_dir_va = y_dir_all[val_start:val_end]
+    base_te = base_prices_all[test_start:]
 
     n_features = x_tr_raw.shape[-1]
     scaler = RobustScaler()
@@ -495,7 +619,7 @@ def run_pystock_pipeline(
         latest_prob_up = float(1.0 / (1.0 + math.exp(-float(lat_dir_logit.cpu().numpy()[0]))))
 
     step1_pred_price = base_te * np.exp(np.clip(test_ret_pred[:, 0], -0.25, 0.25))
-    step1_actual_price = base_te * np.exp(np.clip(y_ret_te[:, 0], -0.25, 0.25))
+    step1_actual_price = base_te * np.exp(y_ret_te[:, 0])
     step1_errors = step1_pred_price - step1_actual_price
 
     rmse_1step = float(np.sqrt(np.mean(step1_errors ** 2)))
@@ -504,24 +628,11 @@ def run_pystock_pipeline(
     rmse_skill_pct = ((baseline_rmse - rmse_1step) / max(baseline_rmse, 1e-8)) * 100.0
 
     actual_up = (y_ret_te[:, 0] > 0.0).astype(bool)
-    bull_calls = test_dir_probs >= threshold
-    bear_calls = test_dir_probs <= (1.0 - threshold)
-    active_mask = bull_calls | bear_calls
-
-    if np.any(active_mask):
-        active_calls = int(np.sum(active_mask))
-        wins = int(
-            np.sum((bull_calls[active_mask] & actual_up[active_mask]) | (bear_calls[active_mask] & (~actual_up[active_mask])))
-        )
-        losses = max(0, active_calls - wins)
-        win_rate = (wins / active_calls) * 100.0
-    else:
-        active_calls = int(len(actual_up))
-        wins = int(np.sum((test_dir_probs >= 0.5) == actual_up))
-        losses = max(0, active_calls - wins)
-        win_rate = (wins / max(1, active_calls)) * 100.0
-
-    win_loss_ratio = float(wins / losses) if losses > 0 else float(wins)
+    predicted_up = test_dir_probs >= 0.5
+    direction_accuracy = float(np.mean(predicted_up == actual_up) * 100.0)
+    majority_up = bool(np.mean(y_dir_tr) >= 0.5)
+    direction_baseline_accuracy = float(np.mean(majority_up == actual_up) * 100.0)
+    direction_brier = float(np.mean((test_dir_probs - actual_up.astype(np.float32)) ** 2))
 
     latest_close = float(df["Close"].iloc[-1])
     ret_std_1step = float(np.std(y_ret_tr[:, 0])) if len(y_ret_tr) > 1 else 0.015
@@ -548,16 +659,19 @@ def run_pystock_pipeline(
         "interval": interval,
         "arch": arch,
         "latest_close": latest_close,
+        "latest_bar_time": df.index[-1].strftime(
+            "%Y-%m-%d" if interval == "1d" else "%Y-%m-%d %H:%M"
+        ),
+        "model_run_time": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC"),
+        "epochs_trained": len(train_curve),
         "latest_prob_up": float(np.clip(latest_prob_up, 0.0, 1.0)),
+        "direction_accuracy": direction_accuracy,
+        "direction_baseline_accuracy": direction_baseline_accuracy,
+        "direction_brier": direction_brier,
         "rmse_1step": rmse_1step,
         "mae_1step": mae_1step,
         "baseline_rmse": baseline_rmse,
         "rmse_skill_pct": rmse_skill_pct,
-        "win_rate": win_rate,
-        "wins": wins,
-        "losses": losses,
-        "active_calls": active_calls,
-        "win_loss_ratio": win_loss_ratio,
         "recent_closes": df["Close"].tail(45).astype(float).tolist(),
         "proj_prices": proj_prices,
         "band_1s_hi": band_1s_hi,
@@ -576,46 +690,112 @@ def run_pystock_pipeline(
     }
 
 
-st.title("PyStockNet Pro — Neural Market Research Terminal")
-st.caption("Attention-augmented recurrent forecasting engine with QQQ / ^VIX macro context and holdout benchmarking. Not financial advice.")
+st.title("PyStockNet")
+st.caption(
+    "Market research and forecast scenarios. Model scores are uncalibrated and are not trading instructions."
+)
 
 with st.sidebar:
-    st.header("Model & Market Controls")
-    ticker = (
-        st.text_input(
-            "Target Ticker",
-            value="NVDA",
-            help="Any yfinance symbol: NVDA, AAPL, MSFT, TSLA, RELIANCE.NS, BTC-USD, ^NSEI",
-        )
-        .strip()
-        .upper()
-        or "NVDA"
+    st.header("Analysis setup")
+    if "ticker" not in st.session_state:
+        st.session_state["ticker"] = "NVDA"
+    if "instrument_search_results" not in st.session_state:
+        st.session_state["instrument_search_results"] = []
+
+    st.caption("Search listings covered by Yahoo Finance; exchange and symbol coverage is not exhaustive.")
+    search_query = st.text_input(
+        "Find a company or ticker",
+        key="instrument_search_query",
+        placeholder="Company name or symbol",
     )
-    mode = st.selectbox("Timeframe Mode", ["Daily (1d)", "Intraday 5m (5d)"])
-    arch = st.selectbox("Backbone Architecture", ["BiLSTM+Attn", "LSTM+Attn", "GRU"])
-    seq_len = st.slider("Lookback Window (bars)", min_value=15, max_value=60, value=30, step=5)
-    horizon = st.slider("Forecast Horizon (steps)", min_value=1, max_value=10, value=5)
-    threshold = st.slider("Signal Confidence Threshold", min_value=0.50, max_value=0.75, value=0.55, step=0.01)
+    if st.button("Search listings", width="stretch"):
+        st.session_state["instrument_search_results"] = []
+        if not search_query.strip():
+            st.warning("Enter a company name or ticker to search.")
+        else:
+            try:
+                st.session_state["instrument_search_results"] = search_instruments(search_query)
+                if not st.session_state["instrument_search_results"]:
+                    st.info("No matching equity listings found.")
+            except Exception as exc:
+                st.error(f"Could not search Yahoo Finance listings: {exc}")
 
-    with st.expander("Advanced Training Hyperparameters"):
-        hidden_size = st.selectbox("Hidden Dimension", [32, 64, 96, 128], index=1)
-        num_layers = st.selectbox("Recurrent Layers", [1, 2, 3], index=1)
-        epochs = st.slider("Max Epochs", min_value=20, max_value=150, value=60, step=5)
-        lr = st.select_slider("Learning Rate", options=[2e-3, 1e-3, 5e-4, 2.5e-4], value=1e-3)
+    search_results = st.session_state["instrument_search_results"]
+    if search_results:
+        selected_result = st.selectbox(
+            "Matching listings",
+            options=range(len(search_results)),
+            format_func=lambda index: (
+                f"{search_results[index]['symbol']} · {search_results[index]['name']} "
+                f"({search_results[index]['exchange']})"
+            ),
+        )
+        if st.button("Use & analyze selected ticker", width="stretch"):
+            st.session_state["ticker"] = search_results[selected_result]["symbol"]
+            st.session_state["pystock_run_revision"] = (
+                st.session_state.get("pystock_run_revision", 0) + 1
+            )
+            st.rerun()
 
-    auto_refresh = st.checkbox("Auto-refresh every 60s", value=False)
-    run_btn = st.button("Run Forecast", type="primary", width="stretch")
+    with st.form("analysis_settings"):
+        ticker = (
+            st.text_input(
+                "Ticker symbol",
+                key="ticker",
+                help="Examples: NVDA, AAPL, RELIANCE.NS, BTC-USD, ^NSEI",
+            )
+            .strip()
+            .upper()
+            or "NVDA"
+        )
+        mode = st.selectbox("Timeframe", ["Daily · 1 day", "Intraday · 5 minutes"])
+        arch = st.selectbox("Model architecture", ["BiLSTM+Attn", "LSTM+Attn", "GRU"])
+        seq_len = st.slider("Lookback bars", min_value=15, max_value=60, value=30, step=5)
+        horizon = st.slider("Forecast bars", min_value=1, max_value=10, value=5)
 
-if mode == "Daily (1d)":
+        with st.expander("Training details"):
+            hidden_size = st.selectbox("Hidden dimension", [32, 64, 96, 128], index=1)
+            num_layers = st.selectbox("Recurrent layers", [1, 2, 3], index=1)
+            epochs = st.slider("Training epochs", min_value=20, max_value=150, value=60, step=5)
+            lr = st.select_slider("Learning rate", options=[2e-3, 1e-3, 5e-4, 2.5e-4], value=1e-3)
+
+        run_btn = st.form_submit_button("Refresh data & run forecast", type="primary", width="stretch")
+
+    threshold = st.slider(
+        "Signal threshold",
+        min_value=0.51,
+        max_value=0.75,
+        value=0.60,
+        step=0.01,
+        help="Higher thresholds show fewer directional calls. Scores are not calibrated probabilities.",
+    )
+
+if mode == "Daily · 1 day":
     interval, period, start = "1d", None, "2019-01-01"
 else:
     interval, period, start = "5m", "5d", None
 
-config_key = (ticker, interval, period, start, seq_len, horizon, epochs, hidden_size, num_layers, arch, lr, threshold)
+config_key = (
+    "purged-holdout-v2",
+    ticker,
+    interval,
+    period,
+    start,
+    seq_len,
+    horizon,
+    epochs,
+    hidden_size,
+    num_layers,
+    arch,
+    lr,
+)
+if run_btn:
+    st.session_state["pystock_run_revision"] = st.session_state.get("pystock_run_revision", 0) + 1
+run_revision = st.session_state.get("pystock_run_revision", 0)
 
 if "pystock_out" not in st.session_state or st.session_state.get("pystock_key") != config_key or run_btn:
     try:
-        with st.spinner(f"Training {arch} engine on {ticker} ({interval})..."):
+        with st.spinner(f"Preparing {ticker} market data and training the model..."):
             st.session_state["pystock_out"] = run_pystock_pipeline(
                 ticker=ticker,
                 interval=interval,
@@ -628,35 +808,73 @@ if "pystock_out" not in st.session_state or st.session_state.get("pystock_key") 
                 num_layers=num_layers,
                 arch=arch,
                 lr=lr,
-                threshold=threshold,
+                refresh_id=run_revision,
             )
             st.session_state["pystock_key"] = config_key
     except Exception as exc:
-        st.error(f"Could not run forecast for '{ticker}': {exc}")
+        st.error(f"Could not run analysis for '{ticker}': {exc}")
         st.stop()
 
 out = st.session_state["pystock_out"]
 prob_up = out["latest_prob_up"]
 prob_down = 1.0 - prob_up
+direction_accuracy = out["direction_accuracy"]
 
 if prob_up >= threshold:
-    signal_label = "BULLISH"
+    signal_label = "Model leans up"
 elif prob_down >= threshold:
-    signal_label = "BEARISH"
+    signal_label = "Model leans down"
 else:
-    signal_label = "NEUTRAL"
+    signal_label = "No clear edge"
 
-c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Latest Close", f"{out['latest_close']:.2f}")
-c2.metric("Next-Bar Signal", signal_label, f"UP {prob_up * 100:.1f}% / DN {prob_down * 100:.1f}%")
-c3.metric("1-Step Holdout RMSE", f"{out['rmse_1step']:.2f}", f"vs {out['baseline_rmse']:.2f} naive ({out['rmse_skill_pct']:+.1f}%)")
-c4.metric("Holdout Win Rate", f"{out['win_rate']:.1f}%", f"{out['wins']}W / {out['losses']}L")
-c5.metric("Win / Loss Ratio", f"{out['win_loss_ratio']:.2f}", f"{out['active_calls']} active calls")
+st.markdown(
+    f"""
+    <section class="signal-hero">
+        <div class="signal-hero-row">
+            <div>
+                <div class="signal-hero-kicker">Directional scenario · uncalibrated model score</div>
+                <div class="signal-hero-title">{html.escape(signal_label)}</div>
+                <div class="signal-hero-symbol">
+                    {html.escape(out['ticker'])} · {html.escape(out['interval'])} ·
+                    model data through {html.escape(out['latest_bar_time'])}
+                </div>
+            </div>
+            <div class="signal-hero-score">Up score {prob_up:.1%}</div>
+        </div>
+        <div class="signal-hero-note">
+            Model run {html.escape(out['model_run_time'])}. Historical results are not a promise of future performance.
+        </div>
+    </section>
+    """,
+    unsafe_allow_html=True,
+)
 
-tab1, tab2, tab3 = st.tabs(["📈 Forecast & Trajectory", "🧪 Model & Holdout Diagnostics", "📡 Multi-Ticker Radar"])
+render_live_quote(out["ticker"], out["interval"])
+st.caption("The quote updates separately; refresh data and run the model in the sidebar to update the forecast.")
+
+price_col, accuracy_col, error_col = st.columns(3, wrap=True)
+price_col.metric("Model snapshot close", f"{out['latest_close']:.2f}")
+accuracy_col.metric(
+    "Holdout direction accuracy",
+    f"{direction_accuracy:.1f}%" if direction_accuracy is not None else "—",
+    f"train-majority baseline {out['direction_baseline_accuracy']:.1f}%",
+)
+error_col.metric(
+    "1-bar holdout RMSE",
+    f"{out['rmse_1step']:.2f}",
+    f"naive baseline {out['baseline_rmse']:.2f}",
+)
+
+st.caption(
+    "The direction score has not been calibrated. Holdout results describe this historical split only; "
+    "the Brier score and baselines are available in Diagnostics."
+)
+
+tab1, tab2, tab3 = st.tabs(["Forecast", "Diagnostics", "Watchlist"])
 
 with tab1:
-    st.subheader(f"{out['ticker']} ({out['interval']}) — Recent Close & {horizon}-Step Forward Trajectory")
+    st.subheader("Forecast scenarios")
+    st.caption("Shaded bands are heuristic volatility ranges, not calibrated confidence intervals.")
 
     recent_closes = out["recent_closes"]
     proj_prices = out["proj_prices"]
@@ -669,65 +887,61 @@ with tab1:
 
     tick_vals = hist_x_num[::5] + ([0] if 0 not in hist_x_num[::5] else []) + proj_x_num[1:]
     tick_vals = sorted(set(tick_vals))
-    tick_text = [("T-0" if v == 0 else (f"T{v}" if v < 0 else f"+{v}")) for v in tick_vals]
+    tick_text = [("Latest" if v == 0 else f"{v:+d}") for v in tick_vals]
 
     fig = go.Figure()
 
-    # ±2σ outer cone
     fig.add_trace(
         go.Scatter(
             x=proj_x_num + proj_x_num[::-1],
             y=b2_hi + b2_lo[::-1],
             fill="toself",
-            fillcolor="rgba(56, 189, 248, 0.08)",
+            fillcolor="rgba(37, 99, 235, 0.08)",
             line=dict(color="rgba(0,0,0,0)"),
             hoverinfo="skip",
-            name="±2σ Envelope",
+            name="Wider heuristic range",
         )
     )
 
-    # ±1σ inner cone
     fig.add_trace(
         go.Scatter(
             x=proj_x_num + proj_x_num[::-1],
             y=b1_hi + b1_lo[::-1],
             fill="toself",
-            fillcolor="rgba(56, 189, 248, 0.18)",
+            fillcolor="rgba(37, 99, 235, 0.16)",
             line=dict(color="rgba(0,0,0,0)"),
             hoverinfo="skip",
-            name="±1σ Volatility Band",
+            name="Narrower heuristic range",
         )
     )
 
-    # Historical closes ending at x = 0 (T-0)
     fig.add_trace(
         go.Scatter(
             x=hist_x_num,
             y=recent_closes,
             mode="lines",
-            line=dict(width=2.5, color="#38BDF8"),
-            name=f"{out['ticker']} Historical Close",
+            line=dict(width=2.5, color="#475569"),
+            name="Historical close",
         )
     )
 
-    # Forward trajectory starting at x = 0 (T-0)
     fig.add_trace(
         go.Scatter(
             x=proj_x_num,
             y=proj_prices,
             mode="lines+markers",
-            line=dict(width=2.5, dash="dot", color="#34D399"),
-            marker=dict(size=7, color="#34D399"),
-            name=f"Next {horizon} Steps Projection",
+            line=dict(width=2.5, dash="dot", color="#2563EB"),
+            marker=dict(size=7, color="#2563EB"),
+            name="Model scenario",
         )
     )
 
-    fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.25)")
+    fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="#94A3B8")
     fig.update_layout(
-        xaxis=dict(title="Horizon Step", tickmode="array", tickvals=tick_vals, ticktext=tick_text),
+        xaxis=dict(title="Bars from latest close", tickmode="array", tickvals=tick_vals, ticktext=tick_text),
         yaxis_title="Price",
         hovermode="x unified",
-        template="plotly_dark",
+        template="plotly_white",
         height=450,
     )
     st.plotly_chart(fig, width="stretch")
@@ -739,71 +953,105 @@ with tab1:
             "Step": step_labels,
             "Projected_Price": [round(p, 4) for p in proj_prices[1:]],
             "Cum_Return_%": [round(r, 2) for r in pct_moves],
-            "Lower_1Sigma": [round(p, 4) for p in b1_lo[1:]],
-            "Upper_1Sigma": [round(p, 4) for p in b1_hi[1:]],
+            "Heuristic_Lower": [round(p, 4) for p in b1_lo[1:]],
+            "Heuristic_Upper": [round(p, 4) for p in b1_hi[1:]],
         }
     )
 
-    col_tbl, col_meta = st.columns([1.35, 1.0])
-    with col_tbl:
-        st.markdown("**Multi-Step Forecast Schedule**")
-        st.dataframe(forecast_df, width="stretch", hide_index=True)
-
-        csv_buf = io.StringIO()
-        forecast_df.to_csv(csv_buf, index=False)
-        st.download_button(
-            label="Export Forecast CSV",
-            data=csv_buf.getvalue(),
-            file_name=f"{out['ticker']}_{out['interval']}_{out['arch']}_forecast.csv",
-            mime="text/csv",
+    st.dataframe(forecast_df, width="stretch", hide_index=True)
+    csv_buf = io.StringIO()
+    forecast_df.to_csv(csv_buf, index=False)
+    st.download_button(
+        label="Export forecast CSV",
+        data=csv_buf.getvalue(),
+        file_name=f"{out['ticker']}_{out['interval']}_{out['arch']}_forecast.csv",
+        mime="text/csv",
+    )
+    with st.expander("Model and data details"):
+        st.write(f"**Architecture:** `{out['arch']}` · **Compute device:** `{out['device'].upper()}`")
+        st.write(
+            f"**Samples (train / validation / holdout):** "
+            f"`{out['train_samples']}` / `{out['val_samples']}` / `{out['test_samples']}`"
         )
-
-    with col_meta:
-        st.markdown("**Engine & Split Metadata**")
-        st.write(f"**Backbone:** `{out['arch']}` | **Device:** `{out['device'].upper()}`")
-        st.write(f"**Samples (Train / Val / Holdout):** `{out['train_samples']}` / `{out['val_samples']}` / `{out['test_samples']}`")
-        st.write(f"**1-Step Holdout MAE:** `{out['mae_1step']:.2f}` | **Threshold:** `{threshold:.2f}`")
-        st.write(f"**Engineered Features ({out['num_features']}):** `{', '.join(out['feature_cols'])}`")
+        st.write(
+            f"**Holdout MAE:** `{out['mae_1step']:.2f}` · "
+            f"**Signal threshold:** `{threshold:.2f}` · **Features:** `{out['num_features']}`"
+        )
+        st.write(f"**Epochs completed:** `{out['epochs_trained']}`")
+        st.caption(", ".join(out["feature_cols"]))
 
 with tab2:
-    col_l, col_r = st.columns(2)
+    brier_col, skill_col, sample_col = st.columns(3, wrap=True)
+    brier_col.metric("Holdout Brier score", f"{out['direction_brier']:.3f}", "lower is better")
+    skill_col.metric("RMSE skill vs. naive", f"{out['rmse_skill_pct']:+.1f}%")
+    sample_col.metric("Holdout windows", f"{out['test_samples']:,}")
+    st.caption(
+        "This is one horizon-purged historical split, not a multi-period walk-forward simulation. "
+        "The Brier score is not a calibration guarantee."
+    )
+
+    col_l, col_r = st.columns(2, wrap=True)
     with col_l:
-        st.markdown("**Training vs. Validation Loss Curve**")
+        st.markdown("**Training and validation loss**")
         ep_axis = list(range(1, len(out["train_curve"]) + 1))
         loss_fig = go.Figure()
-        loss_fig.add_trace(go.Scatter(x=ep_axis, y=out["train_curve"], mode="lines", name="Train Loss"))
-        loss_fig.add_trace(go.Scatter(x=ep_axis, y=out["val_curve"], mode="lines", name="Validation Loss"))
+        loss_fig.add_trace(
+            go.Scatter(
+                x=ep_axis,
+                y=out["train_curve"],
+                mode="lines",
+                line=dict(color="#2563EB"),
+                name="Train loss",
+            )
+        )
+        loss_fig.add_trace(
+            go.Scatter(
+                x=ep_axis,
+                y=out["val_curve"],
+                mode="lines",
+                line=dict(color="#64748B"),
+                name="Validation loss",
+            )
+        )
         loss_fig.update_layout(
             xaxis_title="Epoch",
             yaxis_title="Combined Loss",
-            template="plotly_dark",
+            template="plotly_white",
             height=340,
         )
         st.plotly_chart(loss_fig, width="stretch")
 
     with col_r:
-        st.markdown("**1-Step Holdout Price Error Distribution**")
+        st.markdown("**One-bar holdout price errors**")
         err_fig = go.Figure()
-        err_fig.add_trace(go.Histogram(x=out["step1_errors"], nbinsx=20, name="Pred - Actual"))
+        err_fig.add_trace(
+            go.Histogram(
+                x=out["step1_errors"],
+                nbinsx=20,
+                marker_color="#2563EB",
+                name="Predicted - actual",
+            )
+        )
         err_fig.update_layout(
             xaxis_title="Price Error (Predicted - Actual)",
             yaxis_title="Count",
-            template="plotly_dark",
+            template="plotly_white",
             height=340,
         )
         st.plotly_chart(err_fig, width="stretch")
 
 with tab3:
-    st.markdown("**Multi-Ticker Quick Scanner**")
+    st.subheader("Watchlist scanner")
+    st.caption("Up to six symbols per scan. Each uncached symbol needs its own model run.")
     watchlist_raw = st.text_input(
         "Watchlist Symbols (comma-separated)",
         value=f"{out['ticker']}, AAPL, MSFT, TSLA, RELIANCE.NS, BTC-USD",
     )
-    if st.button("Scan Watchlist"):
+    if st.button("Scan watchlist", type="primary"):
         symbols = [s.strip().upper() for s in watchlist_raw.split(",") if s.strip()]
         rows = []
         with st.spinner("Scanning watchlist symbols..."):
-            for sym in symbols[:8]:
+            for sym in symbols[:6]:
                 try:
                     res = run_pystock_pipeline(
                         ticker=sym,
@@ -817,19 +1065,25 @@ with tab3:
                         num_layers=num_layers,
                         arch=arch,
                         lr=lr,
-                        threshold=threshold,
+                        refresh_id=0,
                     )
                     p_up = res["latest_prob_up"]
-                    sig = "BULLISH" if p_up >= threshold else ("BEARISH" if (1.0 - p_up) >= threshold else "NEUTRAL")
+                    sig = (
+                        "Leans up"
+                        if p_up >= threshold
+                        else ("Leans down" if (1.0 - p_up) >= threshold else "No clear edge")
+                    )
                     h_ret = ((res["proj_prices"][-1] / res["latest_close"]) - 1.0) * 100.0
                     rows.append(
                         {
                             "Ticker": sym,
                             "Last_Close": round(res["latest_close"], 2),
                             "Signal": sig,
-                            "Prob_Up_%": round(p_up * 100.0, 1),
+                            "Up_Score_Uncalibrated_%": round(p_up * 100.0, 1),
                             f"Proj_{horizon}Step_%": round(h_ret, 2),
-                            "Win_Rate_%": round(res["win_rate"], 1),
+                            "Holdout_Direction_Accuracy_%": (
+                                round(res["direction_accuracy"], 1)
+                            ),
                             "Holdout_RMSE": round(res["rmse_1step"], 2),
                         }
                     )
@@ -837,7 +1091,3 @@ with tab3:
                     rows.append({"Ticker": sym, "Signal": f"Error: {e}"})
         if rows:
             st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-
-if auto_refresh:
-    time.sleep(60)
-    st.rerun()
